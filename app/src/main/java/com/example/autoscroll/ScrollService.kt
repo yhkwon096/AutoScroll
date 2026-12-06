@@ -14,8 +14,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 
 class ScrollService : AccessibilityService() {
@@ -29,8 +29,7 @@ class ScrollService : AccessibilityService() {
 
     private var wm: WindowManager? = null
     private var panel: View? = null
-    private var panelLp: WindowManager.LayoutParams? = null
-    private var toggleBtn: Button? = null
+    private var toggleBtn: TextView? = null
 
     // 연속 스크롤 상태
     private var stroke: GestureDescription.StrokeDescription? = null
@@ -57,42 +56,195 @@ class ScrollService : AccessibilityService() {
         return super.onUnbind(intent)
     }
 
-    // ---------------------------------------------------------------- 패널 UI
+    // ---------------------------------------------------------------- 패널 UI 도우미
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun fmt(v: Float): String = if (v % 1f == 0f) v.toInt().toString() else v.toString()
+
+    private fun tint(tv: TextView, on: Boolean) {
+        (tv.background as GradientDrawable).setColor(
+            if (on) Color.rgb(33, 150, 243) else Color.rgb(70, 70, 70)
+        )
+    }
+
+    private fun smallBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        textSize = 13f
+        gravity = Gravity.CENTER
+        minWidth = dp(28)
+        minHeight = dp(28)
+        setPadding(dp(5), dp(1), dp(5), dp(1))
+        background = GradientDrawable().apply {
+            setColor(Color.rgb(70, 70, 70))
+            cornerRadius = dp(6).toFloat()
+        }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun label(t: String): TextView = TextView(this).apply {
+        text = t
+        setTextColor(Color.WHITE)
+        textSize = 12f
+        minWidth = dp(44)
+        setPadding(dp(4), 0, dp(4), 0)
+    }
+
+    private fun row(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    /** 여러 선택지 중 하나를 고르는 줄 */
+    private fun choiceRow(
+        title: String,
+        options: List<String>,
+        current: Int,
+        onSelect: (Int) -> Unit
+    ): LinearLayout {
+        val r = row()
+        r.addView(label(title))
+        val btns = mutableListOf<TextView>()
+        options.forEachIndexed { i, t ->
+            val b = smallBtn(t) {
+                btns.forEachIndexed { j, v -> tint(v, j == i) }
+                onSelect(i)
+            }
+            btns.add(b)
+            r.addView(b)
+        }
+        btns.forEachIndexed { j, v -> tint(v, j == current) }
+        return r
+    }
+
+    /** − 값 + 형태로 숫자를 조절하는 줄 */
+    private fun stepperRow(
+        title: String,
+        getText: () -> String,
+        onChange: (Int) -> Unit
+    ): LinearLayout {
+        val r = row()
+        val value = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            minWidth = dp(52)
+            text = getText()
+        }
+        r.addView(label(title))
+        r.addView(smallBtn("−") { onChange(-1); value.text = getText() })
+        r.addView(value)
+        r.addView(smallBtn("+") { onChange(1); value.text = getText() })
+        return r
+    }
+
+    // ---------------------------------------------------------------- 패널
 
     fun showPanel() {
         if (panel != null) return
-        val d = resources.displayMetrics.density
-        val p8 = (8 * d).toInt()
+        val cfg = Settings(this)
 
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(p8, p8, p8, p8)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
             background = GradientDrawable().apply {
-                setColor(Color.argb(200, 30, 30, 30))
-                cornerRadius = 16 * d
+                setColor(Color.rgb(30, 30, 30))
+                cornerRadius = dp(10).toFloat()
             }
+            alpha = cfg.panelAlpha / 100f
         }
 
+        // ---- 설정 영역 (⚙ 로 펼치기/접기)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+        }
+
+        box.addView(choiceRow("방식", listOf("구간", "연속"), cfg.mode) {
+            cfg.mode = it
+            restartIfRunning()
+        })
+        box.addView(choiceRow("방향", listOf("↓", "↑", "→", "←"), cfg.direction) {
+            cfg.direction = it
+            restartIfRunning()
+        })
+        box.addView(stepperRow("간격", { "${fmt(cfg.intervalSec)}초" }) { d ->
+            val v = cfg.intervalSec
+            val step = when {
+                v < 10f -> 0.5f
+                v < 60f -> 1f
+                else -> 5f
+            }
+            cfg.intervalSec = (v + d * step).coerceIn(0.5f, 600f)
+        })
+        box.addView(stepperRow("거리", { "${cfg.stepPercent}%" }) { d ->
+            cfg.stepPercent = (cfg.stepPercent + d * 5).coerceIn(10, 80)
+        })
+        box.addView(stepperRow("스와이프", { "${cfg.swipeMs}ms" }) { d ->
+            cfg.swipeMs = (cfg.swipeMs + d * 100).coerceIn(200, 5000)
+        })
+        box.addView(stepperRow("속도", { "${cfg.speedDpPerSec}dp/s" }) { d ->
+            cfg.speedDpPerSec = (cfg.speedDpPerSec + d * 10).coerceIn(10, 800)
+        })
+
+        // 투명도 슬라이더
+        val alphaText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            minWidth = dp(40)
+            text = "${cfg.panelAlpha}%"
+        }
+        val seek = SeekBar(this).apply {
+            max = 80
+            progress = cfg.panelAlpha - 20
+            layoutParams = LinearLayout.LayoutParams(dp(110), LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val a = 20 + p
+                    root.alpha = a / 100f
+                    alphaText.text = "$a%"
+                    cfg.panelAlpha = a
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        val alphaRow = row()
+        alphaRow.addView(label("투명도"))
+        alphaRow.addView(seek)
+        alphaRow.addView(alphaText)
+        box.addView(alphaRow)
+
+        // ---- 상단 바: ≡ ▶ ⚙ ✕
         val handle = TextView(this).apply {
             text = "≡"
             setTextColor(Color.WHITE)
-            textSize = 26f
-            setPadding(p8, 0, p8, 0)
+            textSize = 20f
+            setPadding(dp(6), 0, dp(8), 0)
         }
-        val toggle = Button(this).apply {
-            text = "▶ 시작"
-            setOnClickListener { if (running) stop() else start() }
+        val toggle = smallBtn("▶") { if (running) stop() else start() }
+        val gear = smallBtn("⚙") {
+            box.visibility = if (box.visibility == View.GONE) View.VISIBLE else View.GONE
         }
-        val close = Button(this).apply {
-            text = "✕"
-            setOnClickListener { hidePanel() }
-        }
+        val close = smallBtn("✕") { hidePanel() }
         toggleBtn = toggle
 
-        layout.addView(handle)
-        layout.addView(toggle)
-        layout.addView(close)
+        val bar = row()
+        bar.addView(handle)
+        bar.addView(toggle)
+        bar.addView(gear)
+        bar.addView(close)
+
+        root.addView(bar)
+        root.addView(box)
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -102,10 +254,9 @@ class ScrollService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (16 * d).toInt()
-            y = (120 * d).toInt()
+            x = dp(16)
+            y = dp(120)
         }
-        panelLp = lp
 
         // ≡ 손잡이를 끌어서 패널 이동
         handle.setOnTouchListener(object : View.OnTouchListener {
@@ -122,15 +273,15 @@ class ScrollService : AccessibilityService() {
                     MotionEvent.ACTION_MOVE -> {
                         lp.x = startX + (e.rawX - touchX).toInt()
                         lp.y = startY + (e.rawY - touchY).toInt()
-                        wm?.updateViewLayout(layout, lp)
+                        wm?.updateViewLayout(root, lp)
                     }
                 }
                 return true
             }
         })
 
-        wm?.addView(layout, lp)
-        panel = layout
+        wm?.addView(root, lp)
+        panel = root
     }
 
     fun hidePanel() {
@@ -145,7 +296,7 @@ class ScrollService : AccessibilityService() {
     private fun start() {
         if (running) return
         running = true
-        toggleBtn?.text = "■ 정지"
+        toggleBtn?.text = "■"
         val s = Settings(this)
         if (s.mode == 0) {
             scheduleStep((s.intervalSec * 1000).toLong())
@@ -159,7 +310,15 @@ class ScrollService : AccessibilityService() {
         running = false
         handler.removeCallbacksAndMessages(null)
         stroke = null
-        toggleBtn?.text = "▶ 시작"
+        toggleBtn?.text = "▶"
+    }
+
+    /** 방식·방향을 바꾸면 실행 중이던 스크롤을 새 설정으로 다시 시작 */
+    private fun restartIfRunning() {
+        if (running) {
+            stop()
+            start()
+        }
     }
 
     // ---------------------------------------------------------------- 공통
