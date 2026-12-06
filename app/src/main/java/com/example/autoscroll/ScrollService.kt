@@ -20,8 +20,21 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
+
+/** 화면 높이의 55%까지만 커지는 스크롤뷰 (설정 항목이 많아도 화면을 넘지 않게) */
+private class MaxHeightScrollView(context: Context) : ScrollView(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val maxH = (resources.displayMetrics.heightPixels * 0.55f).toInt()
+        super.onMeasure(
+            widthMeasureSpec,
+            View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
+        )
+    }
+}
 
 class ScrollService : AccessibilityService() {
 
@@ -30,11 +43,22 @@ class ScrollService : AccessibilityService() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val timerHandler = Handler(Looper.getMainLooper())
+
     private var running = false
+    private var paused = false          // 사용자 터치로 잠시 멈춘 상태
+    private var gestureInFlight = false // 우리가 보낸 제스처가 진행 중인 동안 true
 
     private var wm: WindowManager? = null
     private var panel: View? = null
+    private var panelLp: WindowManager.LayoutParams? = null
     private var toggleBtn: TextView? = null
+
+    // 연속 스크롤 상태
+    private var stroke: GestureDescription.StrokeDescription? = null
+    private var curX = 0f
+    private var curY = 0f
+    private var travelled = 0f
 
     private var receiverRegistered = false
 
@@ -83,12 +107,6 @@ class ScrollService : AccessibilityService() {
         receiverRegistered = false
     }
 
-    // 연속 스크롤 상태
-    private var stroke: GestureDescription.StrokeDescription? = null
-    private var curX = 0f
-    private var curY = 0f
-    private var travelled = 0f
-
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -115,6 +133,10 @@ class ScrollService : AccessibilityService() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun fmt(v: Float): String = if (v % 1f == 0f) v.toInt().toString() else v.toString()
+
+    private fun toast(m: String) {
+        Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+    }
 
     private fun tint(tv: TextView, on: Boolean) {
         (tv.background as GradientDrawable).setColor(
@@ -145,7 +167,7 @@ class ScrollService : AccessibilityService() {
         text = t
         setTextColor(Color.WHITE)
         textSize = 12f
-        minWidth = dp(44)
+        minWidth = dp(62)
         setPadding(dp(4), 0, dp(4), 0)
     }
 
@@ -197,6 +219,14 @@ class ScrollService : AccessibilityService() {
         return r
     }
 
+    /** 눌러서 바로 동작하는 버튼들이 한 줄로 늘어선 줄 (프리셋 등) */
+    private fun buttonRow(title: String, labels: List<String>, onClick: (Int) -> Unit): LinearLayout {
+        val r = row()
+        r.addView(label(title))
+        labels.forEachIndexed { i, t -> r.addView(smallBtn(t) { onClick(i) }) }
+        return r
+    }
+
     // ---------------------------------------------------------------- 패널
 
     fun showPanel() {
@@ -213,69 +243,123 @@ class ScrollService : AccessibilityService() {
             alpha = cfg.panelAlpha / 100f
         }
 
-        // ---- 설정 영역 (⚙ 로 펼치기/접기)
+        // ---- 설정 영역 (⚙ 로 펼치기/접기). 항목이 많아서 스크롤 가능
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
             setPadding(0, dp(4), 0, 0)
         }
-
-        box.addView(choiceRow("방식", listOf("구간", "연속"), cfg.mode) {
-            cfg.mode = it
-            restartIfRunning()
-        })
-        box.addView(choiceRow("방향", listOf("↓", "↑", "→", "←"), cfg.direction) {
-            cfg.direction = it
-            restartIfRunning()
-        })
-        box.addView(stepperRow("간격", { "${fmt(cfg.intervalSec)}초" }) { d ->
-            val v = cfg.intervalSec
-            val step = when {
-                v < 10f -> 0.5f
-                v < 60f -> 1f
-                else -> 5f
-            }
-            cfg.intervalSec = (v + d * step).coerceIn(0.5f, 600f)
-        })
-        box.addView(stepperRow("거리", { "${cfg.stepPercent}%" }) { d ->
-            cfg.stepPercent = (cfg.stepPercent + d * 5).coerceIn(10, 80)
-        })
-        box.addView(stepperRow("스와이프", { "${cfg.swipeMs}ms" }) { d ->
-            cfg.swipeMs = (cfg.swipeMs + d * 100).coerceIn(200, 5000)
-        })
-        box.addView(stepperRow("속도", { "${cfg.speedDpPerSec}dp/s" }) { d ->
-            cfg.speedDpPerSec = (cfg.speedDpPerSec + d * 10).coerceIn(10, 800)
-        })
-
-        // 투명도 슬라이더
-        val alphaText = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            gravity = Gravity.CENTER
-            minWidth = dp(40)
-            text = "${cfg.panelAlpha}%"
+        val settingsView = MaxHeightScrollView(this).apply {
+            visibility = View.GONE
+            addView(box)
         }
-        val seek = SeekBar(this).apply {
-            max = 80
-            progress = cfg.panelAlpha - 20
-            layoutParams = LinearLayout.LayoutParams(dp(110), LinearLayout.LayoutParams.WRAP_CONTENT)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val a = 20 + p
-                    root.alpha = a / 100f
-                    alphaText.text = "$a%"
-                    cfg.panelAlpha = a
-                }
 
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
+        // 설정창이 열려 있으면 불투명(1.0), 닫혀 있으면 저장된 투명도.
+        // preview = true 이면 설정창이 열려 있어도 저장된 투명도를 임시로 적용(슬라이더 조절 중 확인용)
+        fun refreshAlpha(preview: Boolean = false) {
+            root.alpha =
+                if (preview || settingsView.visibility != View.VISIBLE) cfg.panelAlpha / 100f else 1f
+        }
+
+        fun buildBox() {
+            box.removeAllViews()
+
+            box.addView(choiceRow("방식", listOf("구간", "연속"), cfg.mode) {
+                cfg.mode = it
+                restartIfRunning()
+            })
+            box.addView(choiceRow("방향", listOf("↓", "↑", "→", "←"), cfg.direction) {
+                cfg.direction = it
+                restartIfRunning()
+            })
+            box.addView(stepperRow("간격", { "${fmt(cfg.intervalSec)}초" }) { d ->
+                val v = cfg.intervalSec
+                val step = when {
+                    v < 10f -> 0.5f
+                    v < 60f -> 1f
+                    else -> 5f
+                }
+                cfg.intervalSec = (v + d * step).coerceIn(0.5f, 600f)
+            })
+            box.addView(stepperRow("거리", { "${cfg.stepPercent}%" }) { d ->
+                cfg.stepPercent = (cfg.stepPercent + d * 5).coerceIn(10, 80)
+            })
+            box.addView(stepperRow("스와이프", { "${cfg.swipeMs}ms" }) { d ->
+                cfg.swipeMs = (cfg.swipeMs + d * 100).coerceIn(200, 5000)
+            })
+            box.addView(stepperRow("속도", { "${cfg.speedDpPerSec}dp/s" }) { d ->
+                cfg.speedDpPerSec = (cfg.speedDpPerSec + d * 10).coerceIn(10, 800)
+            })
+
+            box.addView(stepperRow("터치정지", {
+                if (cfg.pauseOnTouchSec == 0) "끔" else "${cfg.pauseOnTouchSec}초"
+            }) { d ->
+                cfg.pauseOnTouchSec = cfg.pauseOnTouchSec + d
+            })
+            box.addView(stepperRow("종료타이머", {
+                if (cfg.timerMin == 0) "끔" else "${cfg.timerMin}분"
+            }) { d ->
+                cfg.timerMin = cfg.timerMin + d * 5
+            })
+            box.addView(choiceRow("화면유지", listOf("끔", "켬"), if (cfg.keepScreenOn) 1 else 0) {
+                cfg.keepScreenOn = (it == 1)
+                applyKeepScreenOn()
+            })
+
+            // 투명도 슬라이더
+            val alphaText = TextView(this).apply {
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                gravity = Gravity.CENTER
+                minWidth = dp(40)
+                text = "${cfg.panelAlpha}%"
+            }
+            val seek = SeekBar(this).apply {
+                max = 80
+                progress = cfg.panelAlpha - 20
+                layoutParams = LinearLayout.LayoutParams(dp(110), LinearLayout.LayoutParams.WRAP_CONTENT)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    var tracking = false
+
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        val a = 20 + p
+                        alphaText.text = "$a%"
+                        cfg.panelAlpha = a
+                        if (tracking) refreshAlpha(preview = true)
+                    }
+
+                    override fun onStartTrackingTouch(sb: SeekBar?) {
+                        tracking = true
+                        refreshAlpha(preview = true)
+                    }
+
+                    override fun onStopTrackingTouch(sb: SeekBar?) {
+                        tracking = false
+                        refreshAlpha()
+                    }
+                })
+            }
+            val alphaRow = row()
+            alphaRow.addView(label("투명도"))
+            alphaRow.addView(seek)
+            alphaRow.addView(alphaText)
+            box.addView(alphaRow)
+
+            // 프리셋 (방식·방향·간격·거리·스와이프 시간·속도를 묶어서 저장)
+            box.addView(buttonRow("프리셋 불러오기", listOf("1", "2", "3")) { i ->
+                if (cfg.loadPreset(i + 1)) {
+                    restartIfRunning()
+                    buildBox()
+                    toast("프리셋 ${i + 1}을 불러왔어요")
+                } else {
+                    toast("프리셋 ${i + 1}은 비어 있어요")
+                }
+            })
+            box.addView(buttonRow("프리셋 저장", listOf("1", "2", "3")) { i ->
+                cfg.savePreset(i + 1)
+                toast("현재 설정을 프리셋 ${i + 1}에 저장했어요")
             })
         }
-        val alphaRow = row()
-        alphaRow.addView(label("투명도"))
-        alphaRow.addView(seek)
-        alphaRow.addView(alphaText)
-        box.addView(alphaRow)
+        buildBox()
 
         // ---- 상단 바: ≡ ▶ ⚙ ✕
         val handle = TextView(this).apply {
@@ -284,9 +368,18 @@ class ScrollService : AccessibilityService() {
             textSize = 20f
             setPadding(dp(6), 0, dp(8), 0)
         }
-        val toggle = smallBtn("▶") { if (running) stop() else start() }
+        val toggle = smallBtn("▶") {
+            // 설정이 열려 있으면 먼저 닫는다
+            if (settingsView.visibility == View.VISIBLE) {
+                settingsView.visibility = View.GONE
+                refreshAlpha()
+            }
+            if (running) stop() else start()
+        }
         val gear = smallBtn("⚙") {
-            box.visibility = if (box.visibility == View.GONE) View.VISIBLE else View.GONE
+            settingsView.visibility =
+                if (settingsView.visibility == View.GONE) View.VISIBLE else View.GONE
+            refreshAlpha()
         }
         val close = smallBtn("✕") { hidePanel() }
         toggleBtn = toggle
@@ -298,21 +391,29 @@ class ScrollService : AccessibilityService() {
         bar.addView(close)
 
         root.addView(bar)
-        root.addView(box)
+        root.addView(settingsView)
 
+        // ---- 창 설정 (저장된 위치 복원)
+        val dm = resources.displayMetrics
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
-            y = dp(120)
+            x = if (cfg.panelX >= 0) {
+                cfg.panelX.coerceAtMost((dm.widthPixels - dp(48)).coerceAtLeast(0))
+            } else dp(16)
+            y = if (cfg.panelY >= 0) {
+                cfg.panelY.coerceAtMost((dm.heightPixels - dp(48)).coerceAtLeast(0))
+            } else dp(120)
         }
 
-        // ≡ 손잡이를 끌어서 패널 이동
+        // ≡ 손잡이를 끌어서 패널 이동 (손을 떼면 위치 저장)
         handle.setOnTouchListener(object : View.OnTouchListener {
             var startX = 0
             var startY = 0
@@ -329,29 +430,66 @@ class ScrollService : AccessibilityService() {
                         lp.y = startY + (e.rawY - touchY).toInt()
                         wm?.updateViewLayout(root, lp)
                     }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        cfg.panelX = lp.x.coerceAtLeast(0)
+                        cfg.panelY = lp.y.coerceAtLeast(0)
+                    }
                 }
                 return true
             }
         })
 
+        // 패널 바깥(= 다른 앱 화면)을 사용자가 터치하면 일시정지
+        root.setOnTouchListener { _, e ->
+            if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) onUserTouch()
+            false
+        }
+
         wm?.addView(root, lp)
         panel = root
+        panelLp = lp
     }
 
     fun hidePanel() {
         stop()
         panel?.let { wm?.removeView(it) }
         panel = null
+        panelLp = null
         toggleBtn = null
     }
 
-    // ---------------------------------------------------------------- 시작/정지
+    /** 스크롤 실행 중에만 화면 켜짐 유지 (설정에서 끌 수 있음) */
+    private fun applyKeepScreenOn() {
+        val lp = panelLp ?: return
+        val v = panel ?: return
+        val want = running && Settings(this).keepScreenOn
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        val has = (lp.flags and flag) != 0
+        if (want == has) return
+        lp.flags = if (want) lp.flags or flag else lp.flags and flag.inv()
+        wm?.updateViewLayout(v, lp)
+    }
+
+    // ---------------------------------------------------------------- 시작/정지/일시정지
 
     private fun start() {
         if (running) return
         running = true
+        paused = false
         toggleBtn?.text = "■"
+        applyKeepScreenOn()
+
         val s = Settings(this)
+        timerHandler.removeCallbacksAndMessages(null)
+        if (s.timerMin > 0) {
+            timerHandler.postDelayed({
+                if (running) {
+                    stop()
+                    toast("타이머가 끝나서 자동 스크롤을 멈췄어요")
+                }
+            }, s.timerMin * 60_000L)
+        }
+
         if (s.mode == 0) {
             scheduleStep((s.intervalSec * 1000).toLong())
         } else {
@@ -362,9 +500,13 @@ class ScrollService : AccessibilityService() {
 
     private fun stop() {
         running = false
+        paused = false
+        gestureInFlight = false
         handler.removeCallbacksAndMessages(null)
+        timerHandler.removeCallbacksAndMessages(null)
         stroke = null
         toggleBtn?.text = "▶"
+        applyKeepScreenOn()
     }
 
     /** 방식·방향을 바꾸면 실행 중이던 스크롤을 새 설정으로 다시 시작 */
@@ -373,6 +515,42 @@ class ScrollService : AccessibilityService() {
             stop()
             start()
         }
+    }
+
+    /** 사용자가 화면을 터치했을 때 (우리가 보낸 제스처가 진행 중일 때 생긴 터치는 무시) */
+    private fun onUserTouch() {
+        if (!running || gestureInFlight) return
+        pauseForUser()
+    }
+
+    private fun pauseForUser() {
+        if (!running) return
+        val sec = Settings(this).pauseOnTouchSec
+        if (sec <= 0) return
+        handler.removeCallbacksAndMessages(null)
+        stroke = null
+        paused = true
+        toggleBtn?.text = "⏸"
+        handler.postDelayed({ resumeAfterPause() }, sec * 1000L)
+    }
+
+    private fun resumeAfterPause() {
+        if (!running || !paused) return
+        paused = false
+        toggleBtn?.text = "■"
+        val s = Settings(this)
+        if (s.mode == 0) {
+            scheduleStep((s.intervalSec * 1000).toLong())
+        } else {
+            stroke = null
+            continuousStep()
+        }
+    }
+
+    /** 제스처가 취소됐다 = 사용자가 화면을 만졌을 가능성이 큼 */
+    private fun onGestureCancelled(retry: () -> Unit) {
+        if (!running) return
+        if (Settings(this).pauseOnTouchSec > 0) pauseForUser() else retry()
     }
 
     // ---------------------------------------------------------------- 공통
@@ -389,18 +567,24 @@ class ScrollService : AccessibilityService() {
 
     private fun scheduleStep(delayMs: Long) {
         handler.postDelayed({
-            if (!running) return@postDelayed
+            if (!running || paused) return@postDelayed
             val s = Settings(this)
+            gestureInFlight = true
             val ok = dispatchGesture(buildStepGesture(s), object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (running) scheduleStep((s.intervalSec * 1000).toLong())
+                    gestureInFlight = false
+                    if (running && !paused) scheduleStep((s.intervalSec * 1000).toLong())
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (running) scheduleStep(1000)
+                    gestureInFlight = false
+                    onGestureCancelled { scheduleStep(1000) }
                 }
             }, null)
-            if (!ok && running) scheduleStep(1000)
+            if (!ok) {
+                gestureInFlight = false
+                if (running && !paused) scheduleStep(1000)
+            }
         }, delayMs)
     }
 
@@ -430,7 +614,7 @@ class ScrollService : AccessibilityService() {
      * 화면의 60% 정도를 넘어가기 전에 스트로크를 끝내고 새로 시작한다.
      */
     private fun continuousStep() {
-        if (!running) return
+        if (!running || paused) return
         val s = Settings(this)
         val dm = resources.displayMetrics
         val w = dm.widthPixels.toFloat()
@@ -464,10 +648,16 @@ class ScrollService : AccessibilityService() {
             prev.continueStroke(path, 0, segMs, willContinue)
         }
 
+        gestureInFlight = true
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(sd).build(),
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
+                    gestureInFlight = false
+                    if (!running || paused) {
+                        stroke = null
+                        return
+                    }
                     curX = endX
                     curY = endY
                     travelled = newTravelled
@@ -476,15 +666,17 @@ class ScrollService : AccessibilityService() {
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    gestureInFlight = false
                     stroke = null
-                    if (running) handler.postDelayed({ continuousStep() }, 500)
+                    onGestureCancelled { handler.postDelayed({ continuousStep() }, 500) }
                 }
             },
             null
         )
         if (!ok) {
+            gestureInFlight = false
             stroke = null
-            if (running) handler.postDelayed({ continuousStep() }, 500)
+            if (running && !paused) handler.postDelayed({ continuousStep() }, 500)
         }
     }
 }
