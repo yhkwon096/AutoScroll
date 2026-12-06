@@ -34,4 +34,9 @@ class Settings(ctx: Context) {
     var speedDpPerSec: Int
         get() = p.getInt("speedDpPerSec", 100)
         set(v) { p.edit().putInt("speedDpPerSec", v).apply() }
+
+    /** 플로팅 창 불투명도 (%, 20~100) */
+    var panelAlpha: Int
+        get() = p.getInt("panelAlpha", 85)
+        set(v) { p.edit().putInt("panelAlpha", v.coerceIn(20, 100)).apply() }
 }
