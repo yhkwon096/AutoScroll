@@ -727,9 +727,8 @@ class ScrollService : AccessibilityService() {
 
     /**
      * 손가락을 떼지 않고 천천히 끌고 가는 하나의 긴 스트로크를 "조각"으로 이어 붙인다.
-     * - 조각이 길수록 조각 사이의 끊김이 줄어든다(설정의 '조각길이').
-     * - 손가락이 지나는 길이는 화면의 76%. 끝까지 가면 손을 떼고 새로 시작한다.
-     * - 손을 뗄 때 관성(플링)으로 화면이 튀지 않도록 마지막에 아주 짧게 감속한다.
+     * 조각 길이는 설정의 '조각길이'로 조절한다(기본 0.5초).
+     * 화면의 60% 정도를 지나면 손을 떼고 새로 시작한다.
      */
     private fun continuousStep() {
         if (!running || paused) return
@@ -740,12 +739,14 @@ class ScrollService : AccessibilityService() {
         val (dx, dy) = fingerVector(s.direction)
         val vertical = dx == 0f
 
-        val span = (if (vertical) h else w) * 0.76f     // 손가락이 지나갈 전체 길이(가장자리 제스처 영역은 피함)
+        val span = (if (vertical) h else w) * 0.6f
         val speed = s.speedDpPerSec * dm.density          // px/초
-        val segMs = (s.segmentSec * 1000f).toLong()
-        val segLen = speed * segMs / 1000f
-        val taperMs = 200L                                 // 마지막 감속 구간
-        val taperLen = speed * 0.2f * taperMs / 1000f      // 평소 속도의 20%로 이동
+        var segMs = (s.segmentSec * 1000f).toLong()
+        var segLen = speed * segMs / 1000f
+        if (segLen > span) {                               // 조각이 화면보다 길어지지 않게
+            segLen = span
+            segMs = (span / speed * 1000f).toLong().coerceAtLeast(16L)
+        }
 
         val prev = stroke
         if (prev == null) {
@@ -756,43 +757,22 @@ class ScrollService : AccessibilityService() {
             ownTouchGuardUntil = SystemClock.uptimeMillis() + 600
         }
 
-        val left = span - taperLen - travelled
-        val len: Float
-        val durMs: Long
-        val willContinue: Boolean
-        when {
-            left > segLen * 1.5f -> {            // 일반 조각
-                len = segLen
-                durMs = segMs
-                willContinue = true
-            }
-            left > 1f -> {                        // 남은 거리를 한 번에 가는 마지막 일반 조각
-                len = left
-                durMs = (left / speed * 1000f).toLong().coerceAtLeast(16L)
-                willContinue = true
-            }
-            else -> {                             // 감속 조각 후 손 떼기
-                len = taperLen
-                durMs = taperMs
-                willContinue = false
-            }
-        }
-
-        val endX = curX + dx * len
-        val endY = curY + dy * len
+        val endX = curX + dx * segLen
+        val endY = curY + dy * segLen
         val path = Path().apply {
             moveTo(curX, curY)
             lineTo(endX, endY)
         }
-        val newTravelled = travelled + len
+        val newTravelled = travelled + segLen
+        val willContinue = newTravelled + segLen <= span
 
         val sd = if (prev == null) {
-            GestureDescription.StrokeDescription(path, 0, durMs, willContinue)
+            GestureDescription.StrokeDescription(path, 0, segMs, willContinue)
         } else {
-            prev.continueStroke(path, 0, durMs, willContinue)
+            prev.continueStroke(path, 0, segMs, willContinue)
         }
 
-        ownGestureBusyUntil = SystemClock.uptimeMillis() + durMs + 300
+        ownGestureBusyUntil = SystemClock.uptimeMillis() + segMs + 300
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(sd).build(),
             object : GestureResultCallback() {
