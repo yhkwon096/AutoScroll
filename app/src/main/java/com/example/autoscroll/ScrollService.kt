@@ -51,6 +51,8 @@ class ScrollService : AccessibilityService() {
     private var running = false
     private var paused = false           // 사용자 터치로 잠시 멈춘 상태
     private var ownTouchGuardUntil = 0L  // 우리가 보낸 제스처의 시작 신호를 무시할 시각(uptime)
+    private var ownGestureBusyUntil = 0L // 우리가 보낸 제스처 때문에 화면이 움직이는 것으로 볼 시각(uptime)
+    private var lastActivityAt = 0L      // 사용자 조작(터치·화면 스크롤)을 마지막으로 감지한 시각(uptime)
 
     private var panelWanted = false      // ✕로 직접 닫지 않았다면 true (리모컨이 떠 있어야 하는 상태)
     private var hiddenByScreen = false   // 화면 꺼짐/잠금 때문에 숨겨진 상태
@@ -151,6 +153,14 @@ class ScrollService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // 일시정지 중에 화면이 스크롤되면 사용자가 아직 조작 중(드래그·관성 스크롤)이므로,
+        // "마지막 조작" 시각을 갱신해서 이어가기 타이머를 뒤로 미룬다. (우리가 보낸 제스처로 인한 스크롤은 제외)
+        if (event?.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            val now = SystemClock.uptimeMillis()
+            if (running && paused && now >= ownGestureBusyUntil) lastActivityAt = now
+            return
+        }
+
         // 안전장치: 화면이 전환될 때 리모컨이 숨겨진 채이거나 창에서 떨어져 나갔으면 복구
         if (hiddenByScreen) {
             tryShowAfterScreen()
@@ -598,6 +608,16 @@ class ScrollService : AccessibilityService() {
         pauseForUser()
     }
 
+    /** 마지막 조작으로부터 설정한 시간이 지났을 때만 이어간다. 아직이면 남은 시간만큼 더 기다림 */
+    private val resumeCheck = object : Runnable {
+        override fun run() {
+            if (!running || !paused) return
+            val sec = Settings(this@ScrollService).pauseOnTouchSec
+            val remain = lastActivityAt + sec * 1000L - SystemClock.uptimeMillis()
+            if (remain > 0) handler.postDelayed(this, remain) else resumeAfterPause()
+        }
+    }
+
     private fun pauseForUser() {
         if (!running) return
         val sec = Settings(this).pauseOnTouchSec
@@ -605,8 +625,9 @@ class ScrollService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         stroke = null
         paused = true
+        lastActivityAt = SystemClock.uptimeMillis()
         toggleBtn?.text = "⏸"
-        handler.postDelayed({ resumeAfterPause() }, sec * 1000L)
+        handler.postDelayed(resumeCheck, sec * 1000L)
     }
 
     private fun resumeAfterPause() {
@@ -645,12 +666,14 @@ class ScrollService : AccessibilityService() {
             if (!running || paused) return@postDelayed
             val s = Settings(this)
             ownTouchGuardUntil = SystemClock.uptimeMillis() + 600
+            ownGestureBusyUntil = SystemClock.uptimeMillis() + s.swipeMs + 300
             val ok = dispatchGesture(buildStepGesture(s), object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (running && !paused) scheduleStep((s.intervalSec * 1000).toLong())
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    ownGestureBusyUntil = 0L
                     onGestureCancelled { scheduleStep(1000) }
                 }
             }, null)
@@ -720,6 +743,7 @@ class ScrollService : AccessibilityService() {
             prev.continueStroke(path, 0, segMs, willContinue)
         }
 
+        ownGestureBusyUntil = SystemClock.uptimeMillis() + segMs + 300
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(sd).build(),
             object : GestureResultCallback() {
@@ -738,6 +762,7 @@ class ScrollService : AccessibilityService() {
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    ownGestureBusyUntil = 0L
                     stroke = null
                     onGestureCancelled { handler.postDelayed({ continuousStep() }, 500) }
                 }
