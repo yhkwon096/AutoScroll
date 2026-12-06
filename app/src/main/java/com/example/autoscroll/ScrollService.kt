@@ -14,6 +14,8 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -44,10 +46,15 @@ class ScrollService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val timerHandler = Handler(Looper.getMainLooper())
+    private val screenHandler = Handler(Looper.getMainLooper())
 
     private var running = false
-    private var paused = false          // 사용자 터치로 잠시 멈춘 상태
-    private var gestureInFlight = false // 우리가 보낸 제스처가 진행 중인 동안 true
+    private var paused = false           // 사용자 터치로 잠시 멈춘 상태
+    private var ownTouchGuardUntil = 0L  // 우리가 보낸 제스처의 시작 신호를 무시할 시각(uptime)
+
+    private var panelWanted = false      // ✕로 직접 닫지 않았다면 true (리모컨이 떠 있어야 하는 상태)
+    private var hiddenByScreen = false   // 화면 꺼짐/잠금 때문에 숨겨진 상태
+    private var panelAddedAt = 0L
 
     private var wm: WindowManager? = null
     private var panel: View? = null
@@ -62,25 +69,53 @@ class ScrollService : AccessibilityService() {
 
     private var receiverRegistered = false
 
-    // 화면이 꺼지면 스크롤을 멈추고 플로팅 창을 숨긴다. 켜지면(잠금 해제 후) 다시 보여준다.
+    // 화면이 꺼지면 스크롤을 멈추고 리모컨을 숨긴다. 화면이 켜지고 잠금이 풀리면 다시 보여준다.
+    // 브로드캐스트를 놓치는 경우를 대비해 (1) 화면이 켜진 동안 주기적으로 확인하고
+    // (2) 다른 화면으로 전환되는 이벤트에서도 확인한다.
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    screenHandler.removeCallbacks(unlockPoll)
                     stop()
-                    setPanelVisible(false)
+                    hiddenByScreen = true
+                    panel?.visibility = View.GONE
                 }
-                Intent.ACTION_SCREEN_ON -> {
-                    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-                    if (!km.isKeyguardLocked) setPanelVisible(true)
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    tryShowAfterScreen()
+                    startUnlockPoll()
                 }
-                Intent.ACTION_USER_PRESENT -> setPanelVisible(true)
             }
         }
     }
 
-    private fun setPanelVisible(visible: Boolean) {
-        panel?.visibility = if (visible) View.VISIBLE else View.GONE
+    private val unlockPoll = object : Runnable {
+        override fun run() {
+            if (!hiddenByScreen) return
+            tryShowAfterScreen()
+            if (hiddenByScreen && isInteractive()) screenHandler.postDelayed(this, 700)
+        }
+    }
+
+    private fun startUnlockPoll() {
+        screenHandler.removeCallbacks(unlockPoll)
+        if (hiddenByScreen) screenHandler.postDelayed(unlockPoll, 500)
+    }
+
+    private fun isInteractive(): Boolean =
+        (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+
+    private fun isUnlockedAndOn(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        return isInteractive() && !km.isKeyguardLocked
+    }
+
+    private fun tryShowAfterScreen() {
+        if (!hiddenByScreen || !isUnlockedAndOn()) return
+        hiddenByScreen = false
+        if (!panelWanted) return
+        val v = panel
+        if (v == null) showPanel() else v.visibility = View.VISIBLE
     }
 
     private fun registerScreenReceiver() {
@@ -115,7 +150,28 @@ class ScrollService : AccessibilityService() {
         registerScreenReceiver()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // 안전장치: 화면이 전환될 때 리모컨이 숨겨진 채이거나 창에서 떨어져 나갔으면 복구
+        if (hiddenByScreen) {
+            tryShowAfterScreen()
+            return
+        }
+        if (!panelWanted) return
+        val v = panel
+        val stale = v == null ||
+            (!v.isAttachedToWindow && SystemClock.uptimeMillis() - panelAddedAt > 1500)
+        if (stale && isUnlockedAndOn()) {
+            stop()
+            try {
+                if (v != null) wm?.removeView(v)
+            } catch (_: Exception) {
+            }
+            panel = null
+            panelLp = null
+            toggleBtn = null
+            showPanel()
+        }
+    }
 
     override fun onInterrupt() {
         stop()
@@ -231,6 +287,7 @@ class ScrollService : AccessibilityService() {
 
     fun showPanel() {
         if (panel != null) return
+        panelWanted = true
         val cfg = Settings(this)
 
         val root = LinearLayout(this).apply {
@@ -448,11 +505,26 @@ class ScrollService : AccessibilityService() {
         wm?.addView(root, lp)
         panel = root
         panelLp = lp
+        panelAddedAt = SystemClock.uptimeMillis()
+
+        // 잠금 화면이거나 화면이 꺼져 있으면 숨겨 두고, 풀리면 보여준다
+        hiddenByScreen = !isUnlockedAndOn()
+        if (hiddenByScreen) {
+            root.visibility = View.GONE
+            startUnlockPoll()
+        }
     }
 
     fun hidePanel() {
+        panelWanted = false
         stop()
-        panel?.let { wm?.removeView(it) }
+        screenHandler.removeCallbacks(unlockPoll)
+        panel?.let {
+            try {
+                wm?.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
         panel = null
         panelLp = null
         toggleBtn = null
@@ -467,7 +539,10 @@ class ScrollService : AccessibilityService() {
         val has = (lp.flags and flag) != 0
         if (want == has) return
         lp.flags = if (want) lp.flags or flag else lp.flags and flag.inv()
-        wm?.updateViewLayout(v, lp)
+        try {
+            wm?.updateViewLayout(v, lp)
+        } catch (_: Exception) {
+        }
     }
 
     // ---------------------------------------------------------------- 시작/정지/일시정지
@@ -501,7 +576,6 @@ class ScrollService : AccessibilityService() {
     private fun stop() {
         running = false
         paused = false
-        gestureInFlight = false
         handler.removeCallbacksAndMessages(null)
         timerHandler.removeCallbacksAndMessages(null)
         stroke = null
@@ -517,9 +591,10 @@ class ScrollService : AccessibilityService() {
         }
     }
 
-    /** 사용자가 화면을 터치했을 때 (우리가 보낸 제스처가 진행 중일 때 생긴 터치는 무시) */
+    /** 사용자가 화면을 터치했을 때. 우리가 방금 보낸 제스처의 시작 신호는 무시한다 */
     private fun onUserTouch() {
-        if (!running || gestureInFlight) return
+        if (!running) return
+        if (SystemClock.uptimeMillis() < ownTouchGuardUntil) return
         pauseForUser()
     }
 
@@ -569,22 +644,17 @@ class ScrollService : AccessibilityService() {
         handler.postDelayed({
             if (!running || paused) return@postDelayed
             val s = Settings(this)
-            gestureInFlight = true
+            ownTouchGuardUntil = SystemClock.uptimeMillis() + 600
             val ok = dispatchGesture(buildStepGesture(s), object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    gestureInFlight = false
                     if (running && !paused) scheduleStep((s.intervalSec * 1000).toLong())
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
-                    gestureInFlight = false
                     onGestureCancelled { scheduleStep(1000) }
                 }
             }, null)
-            if (!ok) {
-                gestureInFlight = false
-                if (running && !paused) scheduleStep(1000)
-            }
+            if (!ok && running && !paused) scheduleStep(1000)
         }, delayMs)
     }
 
@@ -631,6 +701,8 @@ class ScrollService : AccessibilityService() {
             curX = w / 2 - dx * span / 2
             curY = h / 2 - dy * span / 2
             travelled = 0f
+            // 새 스트로크가 시작될 때 생기는 터치 신호는 사용자 터치가 아니므로 잠시 무시
+            ownTouchGuardUntil = SystemClock.uptimeMillis() + 600
         }
 
         val endX = curX + dx * segLen
@@ -648,13 +720,13 @@ class ScrollService : AccessibilityService() {
             prev.continueStroke(path, 0, segMs, willContinue)
         }
 
-        gestureInFlight = true
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(sd).build(),
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    gestureInFlight = false
                     if (!running || paused) {
+                        // 멈추는 중이면 누르고 있던 가상 손가락을 떼어 준다
+                        if (willContinue) liftFinger(sd, endX, endY)
                         stroke = null
                         return
                     }
@@ -666,7 +738,6 @@ class ScrollService : AccessibilityService() {
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
-                    gestureInFlight = false
                     stroke = null
                     onGestureCancelled { handler.postDelayed({ continuousStep() }, 500) }
                 }
@@ -674,9 +745,18 @@ class ScrollService : AccessibilityService() {
             null
         )
         if (!ok) {
-            gestureInFlight = false
             stroke = null
             if (running && !paused) handler.postDelayed({ continuousStep() }, 500)
+        }
+    }
+
+    /** 이어 붙이던 스트로크를 그 자리에서 끝내서 가상 손가락을 화면에서 뗀다 */
+    private fun liftFinger(sd: GestureDescription.StrokeDescription, x: Float, y: Float) {
+        try {
+            val path = Path().apply { moveTo(x, y) }
+            val end = sd.continueStroke(path, 0, 1, false)
+            dispatchGesture(GestureDescription.Builder().addStroke(end).build(), null, null)
+        } catch (_: Exception) {
         }
     }
 }
