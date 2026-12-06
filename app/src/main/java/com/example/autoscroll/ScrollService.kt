@@ -2,11 +2,16 @@ package com.example.autoscroll
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -31,6 +36,53 @@ class ScrollService : AccessibilityService() {
     private var panel: View? = null
     private var toggleBtn: TextView? = null
 
+    private var receiverRegistered = false
+
+    // 화면이 꺼지면 스크롤을 멈추고 플로팅 창을 숨긴다. 켜지면(잠금 해제 후) 다시 보여준다.
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    stop()
+                    setPanelVisible(false)
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                    if (!km.isKeyguardLocked) setPanelVisible(true)
+                }
+                Intent.ACTION_USER_PRESENT -> setPanelVisible(true)
+            }
+        }
+    }
+
+    private fun setPanelVisible(visible: Boolean) {
+        panel?.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    private fun registerScreenReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenReceiver, filter)
+        }
+        receiverRegistered = true
+    }
+
+    private fun unregisterScreenReceiver() {
+        if (!receiverRegistered) return
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
+        receiverRegistered = false
+    }
+
     // 연속 스크롤 상태
     private var stroke: GestureDescription.StrokeDescription? = null
     private var curX = 0f
@@ -42,6 +94,7 @@ class ScrollService : AccessibilityService() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         showPanel()
+        registerScreenReceiver()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -51,6 +104,7 @@ class ScrollService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        unregisterScreenReceiver()
         hidePanel()
         instance = null
         return super.onUnbind(intent)
