@@ -35,6 +35,11 @@ class Settings(ctx: Context) {
         get() = p.getInt("speedDpPerSec", 100)
         set(v) { p.edit().putInt("speedDpPerSec", v).apply() }
 
+    /** 연속 스크롤: 한 번에 보내는 조각 길이(초). 길수록 끊김이 줄지만 터치 반응은 느려짐 */
+    var segmentSec: Float
+        get() = p.getFloat("segmentSec", 1.5f)
+        set(v) { p.edit().putFloat("segmentSec", v.coerceIn(0.5f, 5f)).apply() }
+
     /** 플로팅 창 불투명도 (%, 20~100) */
     var panelAlpha: Int
         get() = p.getInt("panelAlpha", 85)

@@ -104,6 +104,22 @@ class ScrollService : AccessibilityService() {
         if (hiddenByScreen) screenHandler.postDelayed(unlockPoll, 500)
     }
 
+    /**
+     * 화면 스크롤 이벤트는 사용자가 조작 중인지 알아내는 용도라 일시정지 중에만 받는다.
+     * 항상 받으면 다른 앱이 스크롤할 때마다 이벤트를 만들어 보내야 해서 화면이 버벅일 수 있다.
+     */
+    private fun setScrollEventsEnabled(enabled: Boolean) {
+        try {
+            val info = serviceInfo ?: return
+            val base = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            val want = if (enabled) base or AccessibilityEvent.TYPE_VIEW_SCROLLED else base
+            if (info.eventTypes == want) return
+            info.eventTypes = want
+            serviceInfo = info
+        } catch (_: Exception) {
+        }
+    }
+
     private fun isInteractive(): Boolean =
         (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
 
@@ -148,6 +164,7 @@ class ScrollService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        setScrollEventsEnabled(false)
         showPanel()
         registerScreenReceiver()
     }
@@ -355,6 +372,9 @@ class ScrollService : AccessibilityService() {
             })
             box.addView(stepperRow("속도", { "${cfg.speedDpPerSec}dp/s" }) { d ->
                 cfg.speedDpPerSec = (cfg.speedDpPerSec + d * 10).coerceIn(10, 800)
+            })
+            box.addView(stepperRow("조각길이", { "${fmt(cfg.segmentSec)}초" }) { d ->
+                cfg.segmentSec = cfg.segmentSec + d * 0.5f
             })
 
             box.addView(stepperRow("터치정지", {
@@ -584,6 +604,7 @@ class ScrollService : AccessibilityService() {
     }
 
     private fun stop() {
+        if (paused) setScrollEventsEnabled(false)
         running = false
         paused = false
         handler.removeCallbacksAndMessages(null)
@@ -625,6 +646,7 @@ class ScrollService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         stroke = null
         paused = true
+        setScrollEventsEnabled(true)
         lastActivityAt = SystemClock.uptimeMillis()
         toggleBtn?.text = "⏸"
         handler.postDelayed(resumeCheck, sec * 1000L)
@@ -633,6 +655,7 @@ class ScrollService : AccessibilityService() {
     private fun resumeAfterPause() {
         if (!running || !paused) return
         paused = false
+        setScrollEventsEnabled(false)
         toggleBtn?.text = "■"
         val s = Settings(this)
         if (s.mode == 0) {
@@ -703,8 +726,10 @@ class ScrollService : AccessibilityService() {
     // ---------------------------------------------------------------- 연속 스크롤
 
     /**
-     * 손가락을 떼지 않고 천천히 계속 끌고 가는 하나의 긴 스트로크를 짧은 조각(0.5초)으로 이어 붙인다.
-     * 화면의 60% 정도를 넘어가기 전에 스트로크를 끝내고 새로 시작한다.
+     * 손가락을 떼지 않고 천천히 끌고 가는 하나의 긴 스트로크를 "조각"으로 이어 붙인다.
+     * - 조각이 길수록 조각 사이의 끊김이 줄어든다(설정의 '조각길이').
+     * - 손가락이 지나는 길이는 화면의 76%. 끝까지 가면 손을 떼고 새로 시작한다.
+     * - 손을 뗄 때 관성(플링)으로 화면이 튀지 않도록 마지막에 아주 짧게 감속한다.
      */
     private fun continuousStep() {
         if (!running || paused) return
@@ -715,9 +740,12 @@ class ScrollService : AccessibilityService() {
         val (dx, dy) = fingerVector(s.direction)
         val vertical = dx == 0f
 
-        val span = (if (vertical) h else w) * 0.6f
-        val segMs = 500L
-        val segLen = s.speedDpPerSec * dm.density * segMs / 1000f
+        val span = (if (vertical) h else w) * 0.76f     // 손가락이 지나갈 전체 길이(가장자리 제스처 영역은 피함)
+        val speed = s.speedDpPerSec * dm.density          // px/초
+        val segMs = (s.segmentSec * 1000f).toLong()
+        val segLen = speed * segMs / 1000f
+        val taperMs = 200L                                 // 마지막 감속 구간
+        val taperLen = speed * 0.2f * taperMs / 1000f      // 평소 속도의 20%로 이동
 
         val prev = stroke
         if (prev == null) {
@@ -728,22 +756,43 @@ class ScrollService : AccessibilityService() {
             ownTouchGuardUntil = SystemClock.uptimeMillis() + 600
         }
 
-        val endX = curX + dx * segLen
-        val endY = curY + dy * segLen
+        val left = span - taperLen - travelled
+        val len: Float
+        val durMs: Long
+        val willContinue: Boolean
+        when {
+            left > segLen * 1.5f -> {            // 일반 조각
+                len = segLen
+                durMs = segMs
+                willContinue = true
+            }
+            left > 1f -> {                        // 남은 거리를 한 번에 가는 마지막 일반 조각
+                len = left
+                durMs = (left / speed * 1000f).toLong().coerceAtLeast(16L)
+                willContinue = true
+            }
+            else -> {                             // 감속 조각 후 손 떼기
+                len = taperLen
+                durMs = taperMs
+                willContinue = false
+            }
+        }
+
+        val endX = curX + dx * len
+        val endY = curY + dy * len
         val path = Path().apply {
             moveTo(curX, curY)
             lineTo(endX, endY)
         }
-        val newTravelled = travelled + segLen
-        val willContinue = newTravelled + segLen <= span
+        val newTravelled = travelled + len
 
         val sd = if (prev == null) {
-            GestureDescription.StrokeDescription(path, 0, segMs, willContinue)
+            GestureDescription.StrokeDescription(path, 0, durMs, willContinue)
         } else {
-            prev.continueStroke(path, 0, segMs, willContinue)
+            prev.continueStroke(path, 0, durMs, willContinue)
         }
 
-        ownGestureBusyUntil = SystemClock.uptimeMillis() + segMs + 300
+        ownGestureBusyUntil = SystemClock.uptimeMillis() + durMs + 300
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(sd).build(),
             object : GestureResultCallback() {
