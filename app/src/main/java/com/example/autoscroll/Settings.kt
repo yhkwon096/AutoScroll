@@ -39,4 +39,50 @@ class Settings(ctx: Context) {
     var panelAlpha: Int
         get() = p.getInt("panelAlpha", 85)
         set(v) { p.edit().putInt("panelAlpha", v.coerceIn(20, 100)).apply() }
+
+    /** 스크롤 실행 중 화면이 꺼지지 않게 유지 */
+    var keepScreenOn: Boolean
+        get() = p.getBoolean("keepScreenOn", true)
+        set(v) { p.edit().putBoolean("keepScreenOn", v).apply() }
+
+    /** 화면을 터치하면 일시정지하고, 이 시간(초) 뒤에 이어서 스크롤. 0 = 사용 안 함 */
+    var pauseOnTouchSec: Int
+        get() = p.getInt("pauseOnTouchSec", 5)
+        set(v) { p.edit().putInt("pauseOnTouchSec", v.coerceIn(0, 30)).apply() }
+
+    /** 시작 후 이 시간(분)이 지나면 자동 정지. 0 = 사용 안 함 */
+    var timerMin: Int
+        get() = p.getInt("timerMin", 0)
+        set(v) { p.edit().putInt("timerMin", v.coerceIn(0, 180)).apply() }
+
+    /** 플로팅 창 위치 (-1 = 저장된 값 없음) */
+    var panelX: Int
+        get() = p.getInt("panelX", -1)
+        set(v) { p.edit().putInt("panelX", v).apply() }
+
+    var panelY: Int
+        get() = p.getInt("panelY", -1)
+        set(v) { p.edit().putInt("panelY", v).apply() }
+
+    // ------------------------------------------------------------ 프리셋 (슬롯 1~3)
+    // 저장 항목: 방식, 방향, 간격, 이동 거리, 스와이프 시간, 속도
+
+    fun savePreset(slot: Int) {
+        val v = "$mode,$direction,$intervalSec,$stepPercent,$swipeMs,$speedDpPerSec"
+        p.edit().putString("preset$slot", v).apply()
+    }
+
+    /** 저장된 프리셋을 현재 설정으로 불러온다. 비어 있으면 false */
+    fun loadPreset(slot: Int): Boolean {
+        val str = p.getString("preset$slot", null) ?: return false
+        val t = str.split(",")
+        if (t.size != 6) return false
+        mode = t[0].toIntOrNull() ?: mode
+        direction = t[1].toIntOrNull() ?: direction
+        intervalSec = t[2].toFloatOrNull() ?: intervalSec
+        stepPercent = t[3].toIntOrNull() ?: stepPercent
+        swipeMs = t[4].toIntOrNull() ?: swipeMs
+        speedDpPerSec = t[5].toIntOrNull() ?: speedDpPerSec
+        return true
+    }
 }
