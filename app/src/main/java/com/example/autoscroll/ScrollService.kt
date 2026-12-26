@@ -62,6 +62,8 @@ class ScrollService : AccessibilityService() {
     private var panel: View? = null
     private var panelLp: WindowManager.LayoutParams? = null
     private var toggleBtn: TextView? = null
+    private var gearBtn: TextView? = null
+    private var closeBtn: TextView? = null
 
     // 연속 스크롤 상태
     private var stroke: GestureDescription.StrokeDescription? = null
@@ -165,7 +167,8 @@ class ScrollService : AccessibilityService() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         setScrollEventsEnabled(false)
-        showPanel()
+        // 접근성을 켜거나 시스템이 서비스를 다시 시작해도 리모컨은 자동으로 띄우지 않는다.
+        // 리모컨은 앱에서 '리모컨 표시' 버튼을 눌렀을 때만 showPanel()로 뜬다.
         registerScreenReceiver()
     }
 
@@ -470,6 +473,8 @@ class ScrollService : AccessibilityService() {
         }
         val close = smallBtn("✕") { hidePanel() }
         toggleBtn = toggle
+        gearBtn = gear
+        closeBtn = close
 
         val bar = row()
         bar.addView(handle)
@@ -577,11 +582,19 @@ class ScrollService : AccessibilityService() {
 
     // ---------------------------------------------------------------- 시작/정지/일시정지
 
+    /** ⚙ ✕ 버튼은 정지 상태에서만 보인다 */
+    private fun setExtraButtonsVisible(visible: Boolean) {
+        val v = if (visible) View.VISIBLE else View.GONE
+        gearBtn?.visibility = v
+        closeBtn?.visibility = v
+    }
+
     private fun start() {
         if (running) return
         running = true
         paused = false
-        toggleBtn?.text = "■"
+        toggleBtn?.text = "⏸"
+        setExtraButtonsVisible(false)
         applyKeepScreenOn()
 
         val s = Settings(this)
@@ -611,6 +624,7 @@ class ScrollService : AccessibilityService() {
         timerHandler.removeCallbacksAndMessages(null)
         stroke = null
         toggleBtn?.text = "▶"
+        setExtraButtonsVisible(true)
         applyKeepScreenOn()
     }
 
@@ -648,7 +662,7 @@ class ScrollService : AccessibilityService() {
         paused = true
         setScrollEventsEnabled(true)
         lastActivityAt = SystemClock.uptimeMillis()
-        toggleBtn?.text = "⏸"
+        toggleBtn?.text = "⏳"
         handler.postDelayed(resumeCheck, sec * 1000L)
     }
 
@@ -656,7 +670,7 @@ class ScrollService : AccessibilityService() {
         if (!running || !paused) return
         paused = false
         setScrollEventsEnabled(false)
-        toggleBtn?.text = "■"
+        toggleBtn?.text = "⏸"
         val s = Settings(this)
         if (s.mode == 0) {
             scheduleStep((s.intervalSec * 1000).toLong())
