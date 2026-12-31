@@ -7,6 +7,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -21,6 +22,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -42,6 +44,7 @@ class ScrollService : AccessibilityService() {
 
     companion object {
         var instance: ScrollService? = null
+        private val BTN_GRAY = Color.rgb(70, 70, 70)
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -49,6 +52,8 @@ class ScrollService : AccessibilityService() {
     private val screenHandler = Handler(Looper.getMainLooper())
 
     private var running = false
+    // 시작·정지·일시정지 때마다 올린다. 이전 실행에서 보낸 제스처의 콜백이 뒤늦게 와도 무시하기 위함
+    private var generation = 0
     private var paused = false           // 사용자 터치로 잠시 멈춘 상태
     private var ownTouchGuardUntil = 0L  // 우리가 보낸 제스처의 시작 신호를 무시할 시각(uptime)
     private var ownGestureBusyUntil = 0L // 우리가 보낸 제스처 때문에 화면이 움직이는 것으로 볼 시각(uptime)
@@ -61,9 +66,9 @@ class ScrollService : AccessibilityService() {
     private var wm: WindowManager? = null
     private var panel: View? = null
     private var panelLp: WindowManager.LayoutParams? = null
-    private var toggleBtn: TextView? = null
-    private var gearBtn: TextView? = null
-    private var closeBtn: TextView? = null
+    private var toggleBtn: ImageView? = null
+    private var gearBtn: View? = null
+    private var closeBtn: View? = null
 
     // 연속 스크롤 상태
     private var stroke: GestureDescription.StrokeDescription? = null
@@ -191,14 +196,7 @@ class ScrollService : AccessibilityService() {
         val stale = v == null ||
             (!v.isAttachedToWindow && SystemClock.uptimeMillis() - panelAddedAt > 1500)
         if (stale && isUnlockedAndOn()) {
-            stop()
-            try {
-                if (v != null) wm?.removeView(v)
-            } catch (_: Exception) {
-            }
-            panel = null
-            panelLp = null
-            toggleBtn = null
+            hidePanel()
             showPanel()
         }
     }
@@ -224,13 +222,31 @@ class ScrollService : AccessibilityService() {
         Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
     }
 
-    private fun tint(tv: TextView, on: Boolean) {
-        (tv.background as GradientDrawable).setColor(
-            if (on) Color.rgb(33, 150, 243) else Color.rgb(70, 70, 70)
-        )
+    /** 선택된 버튼은 흰 바탕에 검정, 나머지는 짙은 회색 바탕에 흰색 */
+    private fun tint(v: View, on: Boolean) {
+        (v.background as GradientDrawable).setColor(if (on) Color.WHITE else BTN_GRAY)
+        val fg = if (on) Color.BLACK else Color.WHITE
+        if (v is TextView) v.setTextColor(fg) else if (v is ImageView) v.setColorFilter(fg)
     }
 
-    private fun smallBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+    private fun btnBackground(): GradientDrawable = GradientDrawable().apply {
+        setColor(BTN_GRAY)
+        cornerRadius = dp(6).toFloat()
+    }
+
+    private fun iconBtn(icon: Int, desc: String, onClick: () -> Unit = {}): ImageView =
+        ImageView(this).apply {
+            setImageResource(icon)
+            setColorFilter(Color.WHITE)
+            contentDescription = desc
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = btnBackground()
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+                .apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+            setOnClickListener { onClick() }
+        }
+
+    private fun smallBtn(label: String, onClick: () -> Unit = {}): TextView = TextView(this).apply {
         text = label
         setTextColor(Color.WHITE)
         textSize = 13f
@@ -238,10 +254,7 @@ class ScrollService : AccessibilityService() {
         minWidth = dp(28)
         minHeight = dp(28)
         setPadding(dp(5), dp(1), dp(5), dp(1))
-        background = GradientDrawable().apply {
-            setColor(Color.rgb(70, 70, 70))
-            cornerRadius = dp(6).toFloat()
-        }
+        background = btnBackground()
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
@@ -265,22 +278,20 @@ class ScrollService : AccessibilityService() {
     /** 여러 선택지 중 하나를 고르는 줄 */
     private fun choiceRow(
         title: String,
-        options: List<String>,
+        buttons: List<View>,
         current: Int,
         onSelect: (Int) -> Unit
     ): LinearLayout {
         val r = row()
         r.addView(label(title))
-        val btns = mutableListOf<TextView>()
-        options.forEachIndexed { i, t ->
-            val b = smallBtn(t) {
-                btns.forEachIndexed { j, v -> tint(v, j == i) }
+        buttons.forEachIndexed { i, b ->
+            b.setOnClickListener {
+                buttons.forEachIndexed { j, v -> tint(v, j == i) }
                 onSelect(i)
             }
-            btns.add(b)
             r.addView(b)
         }
-        btns.forEachIndexed { j, v -> tint(v, j == current) }
+        buttons.forEachIndexed { j, v -> tint(v, j == current) }
         return r
     }
 
@@ -299,9 +310,9 @@ class ScrollService : AccessibilityService() {
             text = getText()
         }
         r.addView(label(title))
-        r.addView(smallBtn("−") { onChange(-1); value.text = getText() })
+        r.addView(iconBtn(R.drawable.ic_minus, "$title 줄이기") { onChange(-1); value.text = getText() })
         r.addView(value)
-        r.addView(smallBtn("+") { onChange(1); value.text = getText() })
+        r.addView(iconBtn(R.drawable.ic_plus, "$title 늘리기") { onChange(1); value.text = getText() })
         return r
     }
 
@@ -350,13 +361,17 @@ class ScrollService : AccessibilityService() {
         fun buildBox() {
             box.removeAllViews()
 
-            box.addView(choiceRow("방식", listOf("구간", "연속"), cfg.mode) {
+            box.addView(choiceRow("방식", listOf(smallBtn("구간"), smallBtn("연속")), cfg.mode) {
                 cfg.mode = it
-                restartIfRunning()
             })
-            box.addView(choiceRow("방향", listOf("↓", "↑", "→", "←"), cfg.direction) {
+            val arrows = listOf(
+                iconBtn(R.drawable.ic_down, "아래"),
+                iconBtn(R.drawable.ic_up, "위"),
+                iconBtn(R.drawable.ic_right, "오른쪽"),
+                iconBtn(R.drawable.ic_left, "왼쪽")
+            )
+            box.addView(choiceRow("방향", arrows, cfg.direction) {
                 cfg.direction = it
-                restartIfRunning()
             })
             box.addView(stepperRow("간격", { "${fmt(cfg.intervalSec)}초" }) { d ->
                 val v = cfg.intervalSec
@@ -390,7 +405,7 @@ class ScrollService : AccessibilityService() {
             }) { d ->
                 cfg.timerMin = cfg.timerMin + d * 5
             })
-            box.addView(choiceRow("화면유지", listOf("끔", "켬"), if (cfg.keepScreenOn) 1 else 0) {
+            box.addView(choiceRow("화면유지", listOf(smallBtn("끔"), smallBtn("켬")), if (cfg.keepScreenOn) 1 else 0) {
                 cfg.keepScreenOn = (it == 1)
                 applyKeepScreenOn()
             })
@@ -406,6 +421,9 @@ class ScrollService : AccessibilityService() {
             val seek = SeekBar(this).apply {
                 max = 80
                 progress = cfg.panelAlpha - 20
+                thumbTintList = ColorStateList.valueOf(Color.WHITE)
+                progressTintList = ColorStateList.valueOf(Color.WHITE)
+                progressBackgroundTintList = ColorStateList.valueOf(Color.GRAY)
                 layoutParams = LinearLayout.LayoutParams(dp(110), LinearLayout.LayoutParams.WRAP_CONTENT)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     var tracking = false
@@ -437,7 +455,6 @@ class ScrollService : AccessibilityService() {
             // 프리셋 (방식·방향·간격·거리·스와이프 시간·속도를 묶어서 저장)
             box.addView(buttonRow("프리셋 불러오기", listOf("1", "2", "3")) { i ->
                 if (cfg.loadPreset(i + 1)) {
-                    restartIfRunning()
                     buildBox()
                     toast("프리셋 ${i + 1}을 불러왔어요")
                 } else {
@@ -449,16 +466,16 @@ class ScrollService : AccessibilityService() {
                 toast("현재 설정을 프리셋 ${i + 1}에 저장했어요")
             })
         }
-        buildBox()
 
-        // ---- 상단 바: ≡ ▶ ⚙ ✕
-        val handle = TextView(this).apply {
-            text = "≡"
-            setTextColor(Color.WHITE)
-            textSize = 20f
-            setPadding(dp(6), 0, dp(8), 0)
+        // ---- 상단 바: 이동 손잡이, 재생, 설정, 닫기
+        val handle = ImageView(this).apply {
+            setImageResource(R.drawable.ic_drag)
+            setColorFilter(Color.WHITE)
+            contentDescription = "리모컨 이동"
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
         }
-        val toggle = smallBtn("▶") {
+        val toggle = iconBtn(R.drawable.ic_play, "시작/일시정지") {
             // 설정이 열려 있으면 먼저 닫는다
             if (settingsView.visibility == View.VISIBLE) {
                 settingsView.visibility = View.GONE
@@ -466,12 +483,16 @@ class ScrollService : AccessibilityService() {
             }
             if (running) stop() else start()
         }
-        val gear = smallBtn("⚙") {
-            settingsView.visibility =
-                if (settingsView.visibility == View.GONE) View.VISIBLE else View.GONE
+        val gear = iconBtn(R.drawable.ic_settings, "설정") {
+            if (settingsView.visibility == View.GONE) {
+                buildBox()   // 앱 화면에서 바꾼 값이 있을 수 있으니 열 때마다 새로 읽는다
+                settingsView.visibility = View.VISIBLE
+            } else {
+                settingsView.visibility = View.GONE
+            }
             refreshAlpha()
         }
-        val close = smallBtn("✕") { hidePanel() }
+        val close = iconBtn(R.drawable.ic_close, "닫기") { hidePanel() }
         toggleBtn = toggle
         gearBtn = gear
         closeBtn = close
@@ -563,6 +584,13 @@ class ScrollService : AccessibilityService() {
         panel = null
         panelLp = null
         toggleBtn = null
+        gearBtn = null
+        closeBtn = null
+    }
+
+    /** 앱 화면에서 설정을 저장할 때 실행 중인 스크롤을 멈춘다 */
+    fun stopScroll() {
+        if (running) stop()
     }
 
     /** 스크롤 실행 중에만 화면 켜짐 유지 (설정에서 끌 수 있음) */
@@ -593,7 +621,8 @@ class ScrollService : AccessibilityService() {
         if (running) return
         running = true
         paused = false
-        toggleBtn?.text = "⏸"
+        generation++
+        toggleBtn?.setImageResource(R.drawable.ic_pause)
         setExtraButtonsVisible(false)
         applyKeepScreenOn()
 
@@ -620,20 +649,13 @@ class ScrollService : AccessibilityService() {
         if (paused) setScrollEventsEnabled(false)
         running = false
         paused = false
+        generation++
         handler.removeCallbacksAndMessages(null)
         timerHandler.removeCallbacksAndMessages(null)
         stroke = null
-        toggleBtn?.text = "▶"
+        toggleBtn?.setImageResource(R.drawable.ic_play)
         setExtraButtonsVisible(true)
         applyKeepScreenOn()
-    }
-
-    /** 방식·방향을 바꾸면 실행 중이던 스크롤을 새 설정으로 다시 시작 */
-    private fun restartIfRunning() {
-        if (running) {
-            stop()
-            start()
-        }
     }
 
     /** 사용자가 화면을 터치했을 때. 우리가 방금 보낸 제스처의 시작 신호는 무시한다 */
@@ -660,9 +682,10 @@ class ScrollService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         stroke = null
         paused = true
+        generation++
         setScrollEventsEnabled(true)
         lastActivityAt = SystemClock.uptimeMillis()
-        toggleBtn?.text = "⏳"
+        toggleBtn?.setImageResource(R.drawable.ic_wait)
         handler.postDelayed(resumeCheck, sec * 1000L)
     }
 
@@ -670,7 +693,7 @@ class ScrollService : AccessibilityService() {
         if (!running || !paused) return
         paused = false
         setScrollEventsEnabled(false)
-        toggleBtn?.text = "⏸"
+        toggleBtn?.setImageResource(R.drawable.ic_pause)
         val s = Settings(this)
         if (s.mode == 0) {
             scheduleStep((s.intervalSec * 1000).toLong())
@@ -702,19 +725,21 @@ class ScrollService : AccessibilityService() {
         handler.postDelayed({
             if (!running || paused) return@postDelayed
             val s = Settings(this)
+            val gen = generation
             ownTouchGuardUntil = SystemClock.uptimeMillis() + 600
             ownGestureBusyUntil = SystemClock.uptimeMillis() + s.swipeMs + 300
             val ok = dispatchGesture(buildStepGesture(s), object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (running && !paused) scheduleStep((s.intervalSec * 1000).toLong())
+                    if (gen == generation) scheduleStep((s.intervalSec * 1000).toLong())
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (gen != generation) return
                     ownGestureBusyUntil = 0L
                     onGestureCancelled { scheduleStep(1000) }
                 }
             }, null)
-            if (!ok && running && !paused) scheduleStep(1000)
+            if (!ok && gen == generation) scheduleStep(1000)
         }, delayMs)
     }
 
@@ -786,15 +811,15 @@ class ScrollService : AccessibilityService() {
             prev.continueStroke(path, 0, segMs, willContinue)
         }
 
+        val gen = generation
         ownGestureBusyUntil = SystemClock.uptimeMillis() + segMs + 300
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(sd).build(),
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (!running || paused) {
-                        // 멈추는 중이면 누르고 있던 가상 손가락을 떼어 준다
+                    if (gen != generation) {
+                        // 그사이 멈췄으면 누르고 있던 가상 손가락만 떼어 준다
                         if (willContinue) liftFinger(sd, endX, endY)
-                        stroke = null
                         return
                     }
                     curX = endX
@@ -805,6 +830,7 @@ class ScrollService : AccessibilityService() {
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (gen != generation) return
                     ownGestureBusyUntil = 0L
                     stroke = null
                     onGestureCancelled { handler.postDelayed({ continuousStep() }, 500) }
